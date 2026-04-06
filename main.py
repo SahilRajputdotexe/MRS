@@ -1,67 +1,97 @@
+"""
+Music Recommendation System (MRS)
+
+Analyzes Spotify playlists and generates song recommendations using
+content-based filtering with TF-IDF, one-hot encoding, and cosine similarity.
+
+Dataset: https://www.kaggle.com/datasets/maharshipandya/-spotify-tracks-dataset
+"""
+
+import logging
 import re
 import sys
-import itertools
-import pandas as pd
+from typing import Tuple
+
+import matplotlib.pyplot as plt
 import numpy as np
-import json
-
-from PIL import Image
+import pandas as pd
 import requests
+import spotipy
+import spotipy.util as util
+from PIL import Image
 from io import BytesIO
-
-from skimage import io
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import MinMaxScaler
-import matplotlib.pyplot as plt
-
-import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
-from spotipy.oauth2 import SpotifyOAuth
-import spotipy.util as util
 
-import warnings
-warnings.filterwarnings("ignore")
+from config import (
+    AUDIO_FEATURE_WEIGHT,
+    DATASET_PATH,
+    DEFAULT_WEIGHT_FACTOR,
+    POPULARITY_OHE_WEIGHT,
+    SPOTIFY_CLIENT_ID,
+    SPOTIFY_CLIENT_SECRET,
+    SPOTIFY_REDIRECT_URI,
+    SPOTIFY_SCOPE,
+    TOP_K_RECOMMENDATIONS,
+    VISUALIZATION_COLUMNS,
+)
 
-# https://www.kaggle.com/datasets/maharshipandya/-spotify-tracks-dataset
-spotify_df = pd.read_csv('D:/cpp/MRS/dataset.csv')
-
-
-sorted_data = spotify_df.drop(['Unnamed: 0'], axis=1)
-sorted_data.drop_duplicates(subset=['track_id'], inplace=True)
-
-
-spotify_df['artists'] = spotify_df['artists'].apply(str)
-
-spotify_df['artists_upd'] = spotify_df['artists'].apply(
-    lambda x: re.findall(r"([^']*)", x))
-
-for i in range(spotify_df.shape[0]):
-    spotify_df['artists_upd'][i] = spotify_df['artists_upd'][i][0].split(
-        ';')
-
-spotify_df = spotify_df.explode('artists_upd')
-spotify_df['artists_song'] = spotify_df.apply(
-    lambda row: row['artists_upd']+str(row['track_name']), axis=1)
-spotify_df.drop_duplicates('artists_song', inplace=True)
-
-spotify_df['popularity_5'] = spotify_df['popularity'].apply(lambda x: int(x/5))
-float_cols = spotify_df.dtypes[spotify_df.dtypes == 'float64'].index.values
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
 
 
-def ohe_prep(df, column, new_name):
-    """
-    Create One Hot Encoded features of a specific column
-
-    Parameters:
-        df (pandas dataframe): Spotify Dataframe
-        column (str): Column to be processed
-        new_name (str): new column name to be used
+def load_and_prepare_data(dataset_path: str) -> Tuple[pd.DataFrame, np.ndarray]:
+    """Load the Spotify dataset and prepare it for feature engineering.
 
     Returns:
-        tf_df: One hot encoded features
+        Tuple of (prepared dataframe, float column names).
     """
+    logger.info("Loading dataset from %s", dataset_path)
+    spotify_df = pd.read_csv(dataset_path)
 
+    # Drop unnamed index column and duplicates
+    if "Unnamed: 0" in spotify_df.columns:
+        spotify_df = spotify_df.drop(columns=["Unnamed: 0"])
+    spotify_df.drop_duplicates(subset=["track_id"], inplace=True)
+
+    # Parse artist names from string representation
+    spotify_df["artists"] = spotify_df["artists"].apply(str)
+    spotify_df["artists_upd"] = spotify_df["artists"].apply(
+        lambda x: re.findall(r"([^']*)", x)
+    )
+
+    for i in range(spotify_df.shape[0]):
+        spotify_df["artists_upd"].iloc[i] = spotify_df["artists_upd"].iloc[i][0].split(";")
+
+    # Explode artists and deduplicate by artist+song combo
+    spotify_df = spotify_df.explode("artists_upd")
+    spotify_df["artists_song"] = spotify_df.apply(
+        lambda row: row["artists_upd"] + str(row["track_name"]), axis=1
+    )
+    spotify_df.drop_duplicates("artists_song", inplace=True)
+
+    # Create popularity buckets (quintiles 0-20)
+    spotify_df["popularity_5"] = spotify_df["popularity"].apply(lambda x: int(x / 5))
+
+    float_cols = spotify_df.dtypes[spotify_df.dtypes == "float64"].index.values
+    logger.info("Dataset loaded: %d tracks, %d float features", len(spotify_df), len(float_cols))
+
+    return spotify_df, float_cols
+
+
+def ohe_prep(df: pd.DataFrame, column: str, new_name: str) -> pd.DataFrame:
+    """Create one-hot encoded features of a specific column.
+
+    Args:
+        df: Source dataframe.
+        column: Column to be one-hot encoded.
+        new_name: Prefix for new column names.
+
+    Returns:
+        One-hot encoded dataframe.
+    """
     tf_df = pd.get_dummies(df[column])
     feature_names = tf_df.columns
     tf_df.columns = [new_name + "|" + str(i) for i in feature_names]
@@ -69,163 +99,315 @@ def ohe_prep(df, column, new_name):
     return tf_df
 
 
-def create_feature_Set(df, float_cols):
+def create_feature_set(df: pd.DataFrame, float_cols: np.ndarray) -> pd.DataFrame:
+    """Build the combined feature matrix from genre, popularity, and audio features.
 
-    # tfiidf genre list
+    Combines:
+        - TF-IDF vectors of track genres
+        - One-hot encoded popularity quintiles (weighted by POPULARITY_OHE_WEIGHT)
+        - Min-max scaled audio features (weighted by AUDIO_FEATURE_WEIGHT)
+
+    Returns:
+        Feature dataframe with a 'track_id' column for joining.
+    """
+    # TF-IDF on genre
     tfidf = TfidfVectorizer()
-    tfidf_matrix = tfidf.fit_transform(df['track_genre'])
+    tfidf_matrix = tfidf.fit_transform(df["track_genre"])
     genre_df = pd.DataFrame(tfidf_matrix.toarray())
-    genre_df.columns = ['genre'+'|' + i for i in tfidf.get_feature_names_out()]
+    genre_df.columns = ["genre|" + i for i in tfidf.get_feature_names_out()]
     genre_df.reset_index(drop=True, inplace=True)
 
-    # OHE PREP
-    pop_ohe = ohe_prep(df, 'popularity_5', 'pop')*0.15
+    # One-hot encoded popularity buckets
+    pop_ohe = ohe_prep(df, "popularity_5", "pop") * POPULARITY_OHE_WEIGHT
 
+    # Min-max scaled audio features
     floats = df[float_cols].reset_index(drop=True)
     scaler = MinMaxScaler()
-    floats_scaled = pd.DataFrame(scaler.fit_transform(
-        floats), columns=floats.columns) * 0.2
+    floats_scaled = pd.DataFrame(
+        scaler.fit_transform(floats), columns=floats.columns
+    ) * AUDIO_FEATURE_WEIGHT
 
     final = pd.concat([genre_df, floats_scaled, pop_ohe], axis=1)
-    final['track_id'] = df['track_id'].values
+    final["track_id"] = df["track_id"].values
 
     return final
 
 
-feature_set = create_feature_Set(spotify_df, float_cols=float_cols)
+def get_spotify_client() -> spotipy.Spotify:
+    """Authenticate with Spotify and return an authorized client."""
+    if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
+        logger.error("Spotify credentials not set. Please configure .env file.")
+        sys.exit(1)
 
-client_id = "7e439f5bb1894d09a1bb330d90f5f589"
-client_secret = "f5389add4e8b4d08be7e6aad586685e3"
+    token = util.prompt_for_user_token(
+        SPOTIFY_SCOPE,
+        client_id=SPOTIFY_CLIENT_ID,
+        client_secret=SPOTIFY_CLIENT_SECRET,
+        redirect_uri=SPOTIFY_REDIRECT_URI,
+    )
 
+    if not token:
+        logger.error("Failed to obtain Spotify token.")
+        sys.exit(1)
 
-scope = "user-library-read"
-# if len(sys.argv) > 1:
-#     username = sys.argv[1]
-# else:
-#print("Usage: %s username" % (sys.argv[0],))
-# sys.exit()
-
-auth_manager = SpotifyClientCredentials(
-    client_id=client_id, client_secret=client_secret)
-sp = spotipy.Spotify(auth_manager=auth_manager)
-
-token = util.prompt_for_user_token(
-    scope, client_id=client_id, client_secret=client_secret, redirect_uri="https://localhost:8881/")
-
-sp = spotipy.Spotify(auth=token)
-
-# user playlsts
-id_name = {}
-list_photo = {}
-for i in sp.current_user_playlists()['items']:
-    id_name[i['name']] = i['uri'].split(':')[2]
-    list_photo[i['uri'].split(':')[2]] = i['images'][0]['url']
-
-print(id_name)
+    return spotipy.Spotify(auth=token)
 
 
-def create_neccesary_playlist(playlist_name, id_dic, df):
-    playlist = pd.DataFrame()
-    playlist_name = playlist_name
+def get_user_playlists(sp: spotipy.Spotify) -> Tuple[dict, dict]:
+    """Fetch the current user's playlists.
 
-    for ix, i in enumerate(sp.playlist(id_dic[playlist_name])['tracks']['items']):
-        # print(i['track']['artists'][0]['name'])
-        playlist.loc[ix, 'artists'] = i['track']['artists'][0]['name']
-        playlist.loc[ix, 'name'] = i['track']['name']
-        playlist.loc[ix, 'id'] = i['track']['id']
-        playlist.loc[ix, 'url'] = i['track']['album']['images'][1]['url']
-        playlist.loc[ix, 'date_added'] = i['added_at']
+    Returns:
+        Tuple of (name->id mapping, id->cover_url mapping).
+    """
+    id_name = {}
+    list_photo = {}
 
-    playlist['date_added'] = pd.to_datetime(playlist['date_added'])
-    playlist = playlist[playlist['id'].isin(
-        df['track_id'].values)].sort_values('date_added', ascending=True)
+    try:
+        playlists = sp.current_user_playlists()
+        for item in playlists["items"]:
+            playlist_id = item["uri"].split(":")[2]
+            id_name[item["name"]] = playlist_id
+            if item["images"]:
+                list_photo[playlist_id] = item["images"][0]["url"]
+    except spotipy.exceptions.SpotifyException as e:
+        logger.error("Failed to fetch playlists: %s", e)
+        sys.exit(1)
+
+    return id_name, list_photo
+
+
+def create_necessary_playlist(
+    sp: spotipy.Spotify,
+    playlist_name: str,
+    id_dic: dict,
+    df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Fetch tracks from a Spotify playlist and match them to the dataset.
+
+    Args:
+        sp: Authenticated Spotify client.
+        playlist_name: Name of the playlist to fetch.
+        id_dic: Mapping of playlist names to IDs.
+        df: The full Spotify dataset to match tracks against.
+
+    Returns:
+        DataFrame of matched playlist tracks sorted by date added.
+    """
+    if playlist_name not in id_dic:
+        logger.error("Playlist '%s' not found. Available: %s", playlist_name, list(id_dic.keys()))
+        return pd.DataFrame()
+
+    playlist_data = []
+    try:
+        tracks = sp.playlist(id_dic[playlist_name])["tracks"]["items"]
+        for item in tracks:
+            track = item.get("track")
+            if not track:
+                continue
+            images = track.get("album", {}).get("images", [])
+            playlist_data.append({
+                "artists": track["artists"][0]["name"],
+                "name": track["name"],
+                "id": track["id"],
+                "url": images[1]["url"] if len(images) > 1 else (images[0]["url"] if images else ""),
+                "date_added": item["added_at"],
+            })
+    except spotipy.exceptions.SpotifyException as e:
+        logger.error("Failed to fetch playlist '%s': %s", playlist_name, e)
+        return pd.DataFrame()
+
+    playlist = pd.DataFrame(playlist_data)
+    playlist["date_added"] = pd.to_datetime(playlist["date_added"])
+    playlist = playlist[playlist["id"].isin(df["track_id"].values)].sort_values(
+        "date_added", ascending=True
+    )
+
+    logger.info("Playlist '%s': %d tracks matched to dataset", playlist_name, len(playlist))
     return playlist
 
 
-def visualize_songs(df):
-    temp = df['url'].values
-    plt.figure(figsize=(15, int(0.625*len(temp))))
-    columns = 5
+def visualize_songs(df: pd.DataFrame) -> None:
+    """Display a grid of album cover images for the given tracks."""
+    if df.empty:
+        logger.warning("No tracks to visualize.")
+        return
 
-    for i, url in enumerate(temp):
-        response = requests.get(url)
-        img = Image.open(BytesIO(response.content))
-        plt.subplot(int(len(temp)/columns+1), columns, i+1)
-        #image = io.imread(url)
-        plt.imshow(img)
-        plt.xticks(color='w', fontsize=0.1)
-        plt.yticks(color='w', fontsize=0.1)
-        plt.xlabel(df['track_name'].values[i], fontsize=12)
-        plt.tight_layout(h_pad=0.4, w_pad=0)
-        plt.subplots_adjust(wspace=None, hspace=None)
+    urls = df["url"].values
+    track_names = df["track_name"].values if "track_name" in df.columns else df.get("name", pd.Series()).values
+    columns = VISUALIZATION_COLUMNS
+    rows = int(np.ceil(len(urls) / columns))
 
+    fig, axes = plt.subplots(rows, columns, figsize=(15, int(0.625 * len(urls))))
+
+    # Flatten axes for easy indexing
+    if rows == 1:
+        axes = [axes] if columns == 1 else list(axes)
+    else:
+        axes = axes.flatten()
+
+    for i, url in enumerate(urls):
+        try:
+            response = requests.get(url, timeout=10)
+            response.raise_for_status()
+            img = Image.open(BytesIO(response.content))
+            axes[i].imshow(img)
+            axes[i].set_xlabel(track_names[i], fontsize=10)
+        except (requests.RequestException, OSError) as e:
+            logger.warning("Failed to load image for track %d: %s", i, e)
+            axes[i].text(0.5, 0.5, "No Image", ha="center", va="center")
+
+        axes[i].set_xticks([])
+        axes[i].set_yticks([])
+
+    # Hide unused subplots
+    for j in range(len(urls), len(axes)):
+        axes[j].axis("off")
+
+    plt.tight_layout()
     plt.show()
 
 
-user_playlist = create_neccesary_playlist(
-    'Updowntown', id_name, spotify_df)
-nilabh_playlist = create_neccesary_playlist(
-    '2', id_name, spotify_df)
-# visualize_songs(user_playlist)
+def generate_playlist_feature(
+    complete_feature_set: pd.DataFrame,
+    playlist_df: pd.DataFrame,
+    weight_factor: float,
+) -> Tuple[pd.Series, pd.DataFrame]:
+    """Generate a weighted feature vector for a playlist.
 
-feature_set.rename(columns={'track_id': 'id'}, inplace=True)
+    Applies temporal weighting so more recently added tracks have higher influence.
 
+    Args:
+        complete_feature_set: Full feature matrix with 'id' column.
+        playlist_df: Playlist tracks with 'id' and 'date_added' columns.
+        weight_factor: Exponential decay base for temporal weighting.
 
-def generate_playlist_feature(complete_feature_set, playlist_df, weight_factor):
-    complete_feature_set_playlist = complete_feature_set[complete_feature_set['id'].isin(
-        playlist_df['id'].values)]
-    complete_feature_set_playlist = complete_feature_set_playlist.merge(
-        playlist_df[['id', 'date_added']], on='id', how='inner')
-    complete_feature_set_nonplaylist = complete_feature_set[~complete_feature_set['id'].isin(
-        playlist_df['id'].values)]
+    Returns:
+        Tuple of (weighted playlist feature vector, non-playlist feature set).
+    """
+    in_playlist = complete_feature_set[
+        complete_feature_set["id"].isin(playlist_df["id"].values)
+    ].merge(playlist_df[["id", "date_added"]], on="id", how="inner")
 
-    playlist_feature_set = complete_feature_set_playlist.sort_values(
-        'date_added', ascending=False)
-    most_recent_date = playlist_feature_set.iloc[0, -1]
+    not_in_playlist = complete_feature_set[
+        ~complete_feature_set["id"].isin(playlist_df["id"].values)
+    ]
 
-    for ix, row in playlist_feature_set.iterrows():
-        playlist_feature_set.loc[ix, 'months_from_recent'] = int(
-            (most_recent_date.to_pydatetime()-row.iloc[-1].to_pydatetime()).days/30)
+    if in_playlist.empty:
+        logger.warning("No playlist tracks found in feature set.")
+        return pd.Series(dtype=float), not_in_playlist
 
-    playlist_feature_set['weight'] = playlist_feature_set['months_from_recent'].apply(
-        lambda x: weight_factor ** (-x))
-    playlist_feature_set_weighted = playlist_feature_set.copy()
+    in_playlist = in_playlist.sort_values("date_added", ascending=False)
+    most_recent_date = in_playlist.iloc[0]["date_added"]
 
-    playlist_feature_set_weighted.update(
-        playlist_feature_set_weighted.iloc[:, :-4].mul(playlist_feature_set_weighted.weight, 0))
-    playlist_feature_set_weighted_final = playlist_feature_set_weighted.iloc[:, :-4]
-    return playlist_feature_set_weighted_final.sum(axis=0), complete_feature_set_nonplaylist
+    # Calculate months since most recent addition
+    in_playlist["months_from_recent"] = in_playlist["date_added"].apply(
+        lambda x: int((most_recent_date.to_pydatetime() - x.to_pydatetime()).days / 30)
+    )
 
+    # Apply exponential decay weighting
+    in_playlist["weight"] = in_playlist["months_from_recent"].apply(
+        lambda x: weight_factor ** (-x)
+    )
 
-updowntown_playlist_vector, updowntown_nonplaylist_vector = generate_playlist_feature(
-    feature_set, user_playlist, 1.06)
-nilabh_playlist_vector, nilabh_nonplaylist_vector = generate_playlist_feature(
-    feature_set, nilabh_playlist, 1.03)
+    weighted = in_playlist.copy()
+    feature_cols = weighted.columns[:-4]  # Exclude id, date_added, months_from_recent, weight
+    weighted[feature_cols] = weighted[feature_cols].mul(weighted["weight"], axis=0)
 
-
-def generate_playlist_recos(df, features, nonplaylist_features):
-    non_playlist_df = df[df['track_id'].isin(
-        nonplaylist_features['id'].values)]
-    non_playlist_df['sim'] = cosine_similarity(
-        nonplaylist_features.drop('id', axis=1).values, features.values.reshape(1, -1))[:, 0]
-    non_playlist_df = non_playlist_df.drop_duplicates('track_id')
-    non_playlist_df_top50 = non_playlist_df.sort_values(
-        'sim', ascending=False).head(25)
-    non_playlist_df_top50['url'] = non_playlist_df_top50['track_id'].apply(
-        lambda x: sp.track(x)['album']['images'][1]['url'])
-
-    return non_playlist_df_top50
+    return weighted[feature_cols].sum(axis=0), not_in_playlist
 
 
-recomendations = generate_playlist_recos(
-    spotify_df, updowntown_playlist_vector, updowntown_nonplaylist_vector)
+def generate_playlist_recommendations(
+    sp: spotipy.Spotify,
+    df: pd.DataFrame,
+    features: pd.Series,
+    nonplaylist_features: pd.DataFrame,
+    top_k: int = TOP_K_RECOMMENDATIONS,
+) -> pd.DataFrame:
+    """Generate top-K song recommendations based on cosine similarity.
 
-nilabh_recomendation = generate_playlist_recos(
-    spotify_df, nilabh_playlist_vector, nilabh_nonplaylist_vector)
-# print(recomendations['track_name'])
-# print(nilabh_recomendation['track_name'])
-visualize_songs(recomendations)
-visualize_songs(nilabh_recomendation)
+    Args:
+        sp: Authenticated Spotify client.
+        df: Full Spotify dataset.
+        features: Weighted playlist feature vector.
+        nonplaylist_features: Feature set of tracks not in the playlist.
+        top_k: Number of recommendations to return.
+
+    Returns:
+        DataFrame of recommended tracks with similarity scores and album art URLs.
+    """
+    non_playlist_df = df[df["track_id"].isin(nonplaylist_features["id"].values)].copy()
+    non_playlist_df["sim"] = cosine_similarity(
+        nonplaylist_features.drop("id", axis=1).values,
+        features.values.reshape(1, -1),
+    )[:, 0]
+
+    non_playlist_df = non_playlist_df.drop_duplicates("track_id")
+    top_recommendations = non_playlist_df.sort_values("sim", ascending=False).head(top_k)
+
+    # Fetch album cover URLs
+    urls = []
+    for track_id in top_recommendations["track_id"]:
+        try:
+            track_info = sp.track(track_id)
+            images = track_info.get("album", {}).get("images", [])
+            urls.append(images[1]["url"] if len(images) > 1 else (images[0]["url"] if images else ""))
+        except spotipy.exceptions.SpotifyException:
+            urls.append("")
+    top_recommendations["url"] = urls
+
+    logger.info("Generated %d recommendations", len(top_recommendations))
+    return top_recommendations
 
 
-# print(sp.user_playlist('31vqfeyrgsrk3tc7g22j4tepsz3i'))
+def main() -> None:
+    """Main entry point for the Music Recommendation System."""
+    # Load and prepare data
+    spotify_df, float_cols = load_and_prepare_data(DATASET_PATH)
+
+    # Build feature set
+    feature_set = create_feature_set(spotify_df, float_cols)
+    feature_set.rename(columns={"track_id": "id"}, inplace=True)
+
+    # Authenticate with Spotify
+    sp = get_spotify_client()
+
+    # Fetch user playlists
+    id_name, list_photo = get_user_playlists(sp)
+    logger.info("Found playlists: %s", list(id_name.keys()))
+
+    # Get playlist names from command line or prompt user
+    if len(sys.argv) > 1:
+        playlist_names = sys.argv[1:]
+    else:
+        print("\nAvailable playlists:")
+        for name in id_name:
+            print(f"  - {name}")
+        playlist_input = input("\nEnter playlist name(s) separated by commas: ")
+        playlist_names = [name.strip() for name in playlist_input.split(",")]
+
+    # Process each playlist
+    for playlist_name in playlist_names:
+        logger.info("Processing playlist: '%s'", playlist_name)
+
+        playlist = create_necessary_playlist(sp, playlist_name, id_name, spotify_df)
+        if playlist.empty:
+            logger.warning("Skipping empty playlist: '%s'", playlist_name)
+            continue
+
+        playlist_vector, nonplaylist_vector = generate_playlist_feature(
+            feature_set, playlist, DEFAULT_WEIGHT_FACTOR
+        )
+
+        recommendations = generate_playlist_recommendations(
+            sp, spotify_df, playlist_vector, nonplaylist_vector
+        )
+
+        print(f"\n--- Recommendations based on '{playlist_name}' ---")
+        for _, row in recommendations[["track_name", "artists", "sim"]].iterrows():
+            print(f"  {row['track_name']} by {row['artists']} (similarity: {row['sim']:.4f})")
+
+        visualize_songs(recommendations)
+
+
+if __name__ == "__main__":
+    main()
