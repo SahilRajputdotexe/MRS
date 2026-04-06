@@ -30,3 +30,9 @@ Thumbs.db
 
 # Temp files
 tempCodeRunnerFile.py
+
+# Feature cache
+feature_cache.parquet
+
+# Spotify auth cache
+.cache-*

@@ -1,0 +1,12 @@
+services:
+  mrs:
+    build: .
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./dataset.csv:/app/dataset.csv:ro
+      - ./.env:/app/.env:ro
+      - ./feature_cache.parquet:/app/feature_cache.parquet
+    env_file:
+      - .env
+    restart: unless-stopped

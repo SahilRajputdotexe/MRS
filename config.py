@@ -12,7 +12,13 @@ SPOTIFY_REDIRECT_URI = os.environ.get("SPOTIFY_REDIRECT_URI", "https://localhost
 SPOTIFY_SCOPE = "user-library-read"
 
 # Dataset
-DATASET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset.csv")
+DATASET_PATH = os.environ.get(
+    "MRS_DATASET_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset.csv"),
+)
+
+# Feature cache (parquet format for fast reload)
+FEATURE_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feature_cache.parquet")
 
 # Feature engineering weights
 GENRE_WEIGHT = 1.0
@@ -25,3 +31,6 @@ VISUALIZATION_COLUMNS = 5
 
 # Temporal weighting defaults
 DEFAULT_WEIGHT_FACTOR = 1.06
+
+# Spotify API pagination
+SPOTIFY_PLAYLIST_PAGE_SIZE = 100
