@@ -1,6 +1,3 @@
-# Data
-dataset.csv
-
 # Environment
 .env
 
@@ -31,8 +28,10 @@ Thumbs.db
 # Temp files
 tempCodeRunnerFile.py
 
-# Feature cache
-feature_cache.parquet
-
 # Spotify auth cache
-.cache-*
+.cache*
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
